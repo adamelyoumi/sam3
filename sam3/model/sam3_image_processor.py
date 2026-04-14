@@ -38,6 +38,52 @@ class Sam3Processor:
             input_points_mask=None,
         )
 
+    def _sync_find_stage_with_state(self, state: Dict) -> None:
+        if "original_height" in state and "original_width" in state:
+            if (
+                not torch.is_tensor(self.find_stage.img_ids)
+                or self.find_stage.img_ids.numel() != 1
+            ):
+                self.find_stage.img_ids = torch.tensor(
+                    [0], device=self.device, dtype=torch.long
+                )
+            if (
+                not torch.is_tensor(self.find_stage.text_ids)
+                or self.find_stage.text_ids.numel() != 1
+            ):
+                self.find_stage.text_ids = torch.tensor(
+                    [0], device=self.device, dtype=torch.long
+                )
+            return
+
+        orig_heights = state.get("original_heights", state.get("original_heightS"))
+        orig_widths = state.get("original_widths", state.get("original_widthS"))
+        if orig_heights is None or orig_widths is None:
+            return
+        if len(orig_heights) != len(orig_widths):
+            raise ValueError(
+                "Batched original size lists must have the same length."
+            )
+        batch_size = len(orig_heights)
+        if (
+            not torch.is_tensor(self.find_stage.img_ids)
+            or self.find_stage.img_ids.numel() != batch_size
+        ):
+            self.find_stage.img_ids = torch.arange(
+                batch_size, device=self.device, dtype=torch.long
+            )
+        if (
+            not torch.is_tensor(self.find_stage.text_ids)
+            or self.find_stage.text_ids.numel() != batch_size
+        ):
+            self.find_stage.text_ids = torch.zeros(
+                batch_size, device=self.device, dtype=torch.long
+            )
+        if "geometric_prompt" not in state or state["geometric_prompt"] is None:
+            state["geometric_prompt"] = self.model._get_dummy_prompt(
+                num_prompts=batch_size
+            )
+
     @torch.inference_mode()
     def set_image(self, image, state=None):
         """Sets the image on which we want to do predictions."""
@@ -120,7 +166,15 @@ class Sam3Processor:
         # will erase the previous text prompt if any
         state["backbone_out"].update(text_outputs)
         if "geometric_prompt" not in state:
-            state["geometric_prompt"] = self.model._get_dummy_prompt()
+            if "original_heights" in state or "original_heightS" in state:
+                orig_heights = state.get(
+                    "original_heights", state.get("original_heightS")
+                )
+                state["geometric_prompt"] = self.model._get_dummy_prompt(
+                    num_prompts=len(orig_heights)
+                )
+            else:
+                state["geometric_prompt"] = self.model._get_dummy_prompt()
 
         return self._forward_grounding(state)
 
@@ -142,7 +196,15 @@ class Sam3Processor:
             state["backbone_out"].update(dummy_text_outputs)
 
         if "geometric_prompt" not in state:
-            state["geometric_prompt"] = self.model._get_dummy_prompt()
+            if "original_heights" in state or "original_heightS" in state:
+                orig_heights = state.get(
+                    "original_heights", state.get("original_heightS")
+                )
+                state["geometric_prompt"] = self.model._get_dummy_prompt(
+                    num_prompts=len(orig_heights)
+                )
+            else:
+                state["geometric_prompt"] = self.model._get_dummy_prompt()
 
         # adding a batch and sequence dimension
         boxes = torch.tensor(box, device=self.device, dtype=torch.float32).view(1, 1, 4)
@@ -181,6 +243,7 @@ class Sam3Processor:
 
     @torch.inference_mode()
     def _forward_grounding(self, state: Dict):
+        self._sync_find_stage_with_state(state)
         outputs = self.model.forward_grounding(
             backbone_out=state["backbone_out"],
             find_input=self.find_stage,
@@ -196,27 +259,68 @@ class Sam3Processor:
         out_probs = (out_probs * presence_score).squeeze(-1)
 
         keep = out_probs > self.confidence_threshold
-        out_probs = out_probs[keep]
-        out_masks = out_masks[keep]
-        out_bbox = out_bbox[keep]
+        if "original_height" in state and "original_width" in state:
+            out_probs = out_probs[keep]
+            out_masks = out_masks[keep]
+            out_bbox = out_bbox[keep]
 
-        # convert to [x0, y0, x1, y1] format
-        boxes = box_ops.box_cxcywh_to_xyxy(out_bbox)
+            # convert to [x0, y0, x1, y1] format
+            boxes = box_ops.box_cxcywh_to_xyxy(out_bbox)
 
-        img_h = state["original_height"]
-        img_w = state["original_width"]
-        scale_fct = torch.tensor([img_w, img_h, img_w, img_h]).to(self.device)
-        boxes = boxes * scale_fct[None, :]
+            img_h = state["original_height"]
+            img_w = state["original_width"]
+            scale_fct = torch.tensor([img_w, img_h, img_w, img_h]).to(self.device)
+            boxes = boxes * scale_fct[None, :]
 
-        out_masks = interpolate(
-            out_masks.unsqueeze(1),
-            (img_h, img_w),
-            mode="bilinear",
-            align_corners=False,
-        ).sigmoid()
+            out_masks = interpolate(
+                out_masks.unsqueeze(1),
+                (img_h, img_w),
+                mode="bilinear",
+                align_corners=False,
+            ).sigmoid()
 
-        state["masks_logits"] = out_masks
-        state["masks"] = out_masks > 0.5
-        state["boxes"] = boxes
-        state["scores"] = out_probs
+            state["masks_logits"] = out_masks
+            state["masks"] = out_masks > 0.5
+            state["boxes"] = boxes
+            state["scores"] = out_probs
+            return state
+
+        orig_heights = state.get("original_heights", state.get("original_heightS"))
+        orig_widths = state.get("original_widths", state.get("original_widthS"))
+        if orig_heights is None or orig_widths is None:
+            raise KeyError(
+                "State must contain either original_height/original_width or "
+                "original_heights/original_widths for batched inputs."
+            )
+
+        batched_masks_logits = []
+        batched_masks = []
+        batched_boxes = []
+        batched_scores = []
+        for img_idx, (img_h, img_w) in enumerate(zip(orig_heights, orig_widths)):
+            img_keep = keep[img_idx]
+            img_probs = out_probs[img_idx][img_keep]
+            img_masks = out_masks[img_idx][img_keep]
+            img_bbox = out_bbox[img_idx][img_keep]
+
+            img_boxes = box_ops.box_cxcywh_to_xyxy(img_bbox)
+            scale_fct = torch.tensor([img_w, img_h, img_w, img_h]).to(self.device)
+            img_boxes = img_boxes * scale_fct[None, :]
+
+            img_masks = interpolate(
+                img_masks.unsqueeze(1),
+                (img_h, img_w),
+                mode="bilinear",
+                align_corners=False,
+            ).sigmoid()
+
+            batched_masks_logits.append(img_masks)
+            batched_masks.append(img_masks > 0.5)
+            batched_boxes.append(img_boxes)
+            batched_scores.append(img_probs)
+
+        state["masks_logits"] = batched_masks_logits
+        state["masks"] = batched_masks
+        state["boxes"] = batched_boxes
+        state["scores"] = batched_scores
         return state
